@@ -15,7 +15,7 @@ import type {
   Result,
   StatusWindowState
 } from './types'
-import type { RecordingTargetSummary } from '../shared/types/status'
+import type { ProcessingJobCounts, RecordingTargetSummary } from '../shared/types/status'
 import type { HistoryItem } from '../shared/types/history'
 import { WindowService } from './windowService'
 
@@ -46,6 +46,7 @@ type TranscriptionJobState = {
   controller: AbortController
   cancelled: boolean
   committed: boolean
+  phase: keyof ProcessingJobCounts
 }
 
 type TranscriptionJobInput =
@@ -179,7 +180,8 @@ export class TranscriptionJobService {
     this.jobsById.set(jobId, {
       controller: new AbortController(),
       cancelled: false,
-      committed: false
+      committed: false,
+      phase: 'transcribing'
     })
     this.publishStatus()
 
@@ -302,7 +304,8 @@ export class TranscriptionJobService {
     this.jobsById.set(jobId, {
       controller: new AbortController(),
       cancelled: false,
-      committed: false
+      committed: false,
+      phase: 'transcribing'
     })
     this.publishStatus()
     this.trackJob(this.runJob(jobId, { kind: 'retry', item }))
@@ -353,12 +356,14 @@ export class TranscriptionJobService {
       )
       this.throwIfCancelled(jobId)
 
+      this.updateJobPhase(job, target.kind === 'herdr' ? 'sending' : 'saving')
       const output = await this.outputTranscription(
         target,
         transcriptionResult.text,
         job.controller.signal
       )
       this.throwIfCancelled(jobId)
+      this.updateJobPhase(job, 'saving')
       await this.historyService.recordCompletedItem({
         id: input.kind === 'recording' ? input.historyId : input.item.id,
         createdAt: input.kind === 'recording' ? input.createdAt : input.item.createdAt,
@@ -395,6 +400,7 @@ export class TranscriptionJobService {
 
       if (input.kind === 'recording') {
         this.throwIfCancelled(jobId)
+        this.updateJobPhase(job, 'saving')
         try {
           await this.historyService.recordFailedItem({
             id: input.historyId,
@@ -494,6 +500,13 @@ export class TranscriptionJobService {
     }
   }
 
+  private updateJobPhase(job: TranscriptionJobState, phase: TranscriptionJobState['phase']): void {
+    if (job.phase !== phase) {
+      job.phase = phase
+      this.notifyStatusUpdate()
+    }
+  }
+
   private completeJob(jobId: string, notification: TranscriptionJobNotification): void {
     const job = this.jobsById.get(jobId)
     if (job == null) {
@@ -590,8 +603,26 @@ export class TranscriptionJobService {
     }
   }
 
+  private notifyStatusUpdate(): void {
+    const status = this.createStatusWindowState()
+
+    try {
+      WindowService.getExistingInstance()
+        .getStatusWindow()
+        .webContents.send('status:update', status)
+    } catch (error) {
+      this.loggerService.error('状態ウィンドウへの通知に失敗しました', error)
+    }
+  }
+
   private createStatusWindowState(): StatusWindowState {
-    const processingJobCount = [...this.jobsById.values()].filter((job) => !job.cancelled).length
+    const jobCounts: ProcessingJobCounts = { transcribing: 0, sending: 0, saving: 0 }
+    for (const job of this.jobsById.values()) {
+      if (!job.cancelled) {
+        jobCounts[job.phase] += 1
+      }
+    }
+    const processingJobCount = jobCounts.transcribing + jobCounts.sending + jobCounts.saving
 
     if (this.recordingState.kind === 'recording') {
       return {
@@ -605,8 +636,8 @@ export class TranscriptionJobService {
 
     if (processingJobCount > 0) {
       return {
-        kind: 'transcribing',
-        processingJobCount
+        kind: 'processing',
+        jobCounts
       }
     }
 

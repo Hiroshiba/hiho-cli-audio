@@ -34,8 +34,18 @@ const StatusWindowStateSchema = z.discriminatedUnion('kind', [
     .strict(),
   z
     .object({
-      kind: z.literal('transcribing'),
-      processingJobCount: z.number().int().nonnegative()
+      kind: z.literal('processing'),
+      jobCounts: z
+        .object({
+          transcribing: z.number().int().nonnegative(),
+          sending: z.number().int().nonnegative(),
+          saving: z.number().int().nonnegative()
+        })
+        .strict()
+        .refine(
+          ({ transcribing, sending, saving }) => transcribing + sending + saving > 0,
+          '処理中の文字起こしジョブがありません'
+        )
     })
     .strict(),
   z

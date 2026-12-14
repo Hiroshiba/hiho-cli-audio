@@ -14,8 +14,7 @@ const displayText = computed((): string =>
 const stateClass = computed((): string => currentState.value.kind)
 
 const canCancel = computed(
-  (): boolean =>
-    currentState.value.kind === 'recording' || currentState.value.kind === 'transcribing'
+  (): boolean => currentState.value.kind === 'recording' || currentState.value.kind === 'processing'
 )
 
 function createDisplayText(state: StatusWindowState, nowMilliseconds: number): string {
@@ -41,8 +40,19 @@ function createDisplayText(state: StatusWindowState, nowMilliseconds: number): s
       const unreachableTarget: never = state.target
       throw new Error(`未対応の録音出力先表示状態です: ${JSON.stringify(unreachableTarget)}`)
     }
-    case 'transcribing':
-      return `認識中: ${state.processingJobCount}件`
+    case 'processing': {
+      const phases = [
+        { label: '認識', count: state.jobCounts.transcribing },
+        { label: '送信', count: state.jobCounts.sending },
+        { label: '保存', count: state.jobCounts.saving }
+      ].filter(({ count }) => count > 0)
+
+      return phases
+        .map(({ label, count }) =>
+          phases.length === 1 ? `${label}中: ${count}件` : `${label} ${count}`
+        )
+        .join(' · ')
+    }
     case 'completed':
       return state.message
     case 'failed':
@@ -126,7 +136,7 @@ onUnmounted(() => {
         v-if="canCancel"
         type="button"
         class="status-cancel-button"
-        aria-label="音声認識をキャンセル"
+        aria-label="進行中の処理をキャンセル"
         @click="handleCancel"
       >
         <svg class="status-cancel-icon" viewBox="0 0 16 16" aria-hidden="true">
@@ -190,7 +200,7 @@ onUnmounted(() => {
   color: #b3392a;
 }
 
-.status-window.transcribing .status-pill {
+.status-window.processing .status-pill {
   background: #eaf1fe;
   color: #3363a8;
 }
@@ -224,7 +234,7 @@ onUnmounted(() => {
   background: #e2604a;
 }
 
-.status-window.transcribing .status-icon {
+.status-window.processing .status-icon {
   width: 14px;
   height: 14px;
   border: 2.5px solid rgba(51, 99, 168, 0.2);

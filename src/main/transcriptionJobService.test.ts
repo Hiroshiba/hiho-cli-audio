@@ -9,11 +9,15 @@ import { setTimeout as delay } from 'node:timers/promises'
 import ffmpegStatic from 'ffmpeg-static'
 import * as yaml from 'js-yaml'
 import { z } from 'zod'
+import type { HerdrPane, HerdrTransport, StatusWindowState } from './types'
 
 let profilePath = ''
 const clipboardWrites: string[] = []
 const revealedAudioPaths: string[] = []
 const ipcHandlers = new Map<string, (...args: unknown[]) => unknown>()
+const statusUpdateCalls: { channel: string; status: StatusWindowState }[] = []
+let statusWindowShowCalls = 0
+let statusWindowHideCalls = 0
 mock.module('electron', {
   namedExports: {
     app: { getPath: () => profilePath },
@@ -27,6 +31,26 @@ mock.module('electron', {
       }
     },
     shell: { showItemInFolder: (audioPath: string) => revealedAudioPaths.push(audioPath) }
+  }
+})
+mock.module('./windowService', {
+  namedExports: {
+    WindowService: {
+      getExistingInstance: () => ({
+        getStatusWindow: () => ({
+          webContents: {
+            send: (channel: string, status: StatusWindowState) =>
+              statusUpdateCalls.push({ channel, status })
+          }
+        }),
+        showStatusWindow: () => {
+          statusWindowShowCalls += 1
+        },
+        hideStatusWindow: () => {
+          statusWindowHideCalls += 1
+        }
+      })
+    }
   }
 })
 
@@ -66,7 +90,7 @@ async function createWebm(path: string): Promise<Uint8Array> {
   return await fs.readFile(path)
 }
 
-test('保存済み音声の再認識と履歴上限の整合性', async (t) => {
+test('文字起こしジョブと履歴の整合性', async (t) => {
   profilePath = await fs.mkdtemp(join(tmpdir(), 'hiho-audio-recovery-test-'))
   const config = {
     ...schemasModule.DefaultConfig,
@@ -120,7 +144,166 @@ test('保存済み音声の再認識と履歴上限の整合性', async (t) => {
       jobs.stopRecording('recording-next-input-session')
     })
 
-    await t.test('WAV保存後の失敗を同じ履歴と音声で再認識してコピーする', async () => {
+    await t.test('Herdr出力は認識中、送信中、保存中の順に表示してから完了する', async (context) => {
+      const getStatus = ipcHandlers.get('status:get')
+      assert.ok(getStatus != null)
+      const sending = Promise.withResolvers<void>()
+      const saving = Promise.withResolvers<void>()
+      const showCallsBeforeJob = statusWindowShowCalls
+      const hideCallsBeforeJob = statusWindowHideCalls
+      const pane = { paneId: 'recording-pane' }
+      const run = context.mock.fn<HerdrTransport['run']>(() => sending.promise)
+      const originalRecord = history.recordCompletedItem.bind(history)
+      const record = context.mock.method(history, 'recordCompletedItem', async (input) => {
+        await saving.promise
+        return await originalRecord(input)
+      })
+      const clipboardWriteCount = clipboardWrites.length
+      const transcript = 'Herdrへ送る\r\n本文'
+      transcribe = async () => transcript
+
+      try {
+        jobs.submitRecordingData(
+          { sessionId: 'recording-herdr', webmData: validWebm },
+          Promise.resolve({
+            kind: 'herdr',
+            pane,
+            transport: { getCurrentPane: async (): Promise<HerdrPane> => pane, run }
+          })
+        )
+        assert.deepEqual(statusUpdateCalls.at(-1), {
+          channel: 'status:update',
+          status: {
+            kind: 'processing',
+            jobCounts: { transcribing: 1, sending: 0, saving: 0 }
+          }
+        })
+        assert.equal(statusWindowShowCalls, showCallsBeforeJob + 1)
+        assert.deepEqual(getStatus(), {
+          kind: 'processing',
+          jobCounts: { transcribing: 1, sending: 0, saving: 0 }
+        })
+        await waitFor(async () => run.mock.callCount() === 1)
+        assert.deepEqual(run.mock.calls[0]?.arguments.slice(0, 2), [pane, 'Herdrへ送る 本文'])
+        assert.deepEqual(statusUpdateCalls.at(-1), {
+          channel: 'status:update',
+          status: {
+            kind: 'processing',
+            jobCounts: { transcribing: 0, sending: 1, saving: 0 }
+          }
+        })
+        assert.equal(statusWindowShowCalls, showCallsBeforeJob + 1)
+        assert.deepEqual(getStatus(), {
+          kind: 'processing',
+          jobCounts: { transcribing: 0, sending: 1, saving: 0 }
+        })
+        assert.equal(record.mock.callCount(), 0)
+
+        const recordingSessionId = 'recording-herdr-phase-update'
+        jobs.startRecording(recordingSessionId)
+        assert.equal(statusWindowShowCalls, showCallsBeforeJob + 2)
+        sending.resolve()
+        await waitFor(async () => record.mock.callCount() === 1)
+        const savingStatusUpdate = statusUpdateCalls.at(-1)
+        assert.ok(savingStatusUpdate != null)
+        assert.equal(savingStatusUpdate.channel, 'status:update')
+        assert.deepEqual(
+          z
+            .object({ kind: z.literal('recording'), processingJobCount: z.number() })
+            .parse(savingStatusUpdate.status),
+          { kind: 'recording', processingJobCount: 1 }
+        )
+        assert.equal(statusWindowShowCalls, showCallsBeforeJob + 2)
+        assert.deepEqual(
+          z
+            .object({ kind: z.literal('recording'), processingJobCount: z.number() })
+            .parse(getStatus()),
+          { kind: 'recording', processingJobCount: 1 }
+        )
+        jobs.stopRecording(recordingSessionId)
+        assert.deepEqual(getStatus(), {
+          kind: 'processing',
+          jobCounts: { transcribing: 0, sending: 0, saving: 1 }
+        })
+        assert.equal(statusWindowShowCalls, showCallsBeforeJob + 3)
+      } finally {
+        sending.resolve()
+        saving.resolve()
+        jobs.stopRecording('recording-herdr-phase-update')
+        await jobs.waitForJobs()
+      }
+
+      assert.equal(statusWindowShowCalls, showCallsBeforeJob + 5)
+      assert.equal(statusWindowHideCalls, hideCallsBeforeJob)
+      assert.deepEqual(getStatus(), {
+        kind: 'completed',
+        message: 'Herdrへ入力しました',
+        processingJobCount: 0
+      })
+      assert.equal((await history.listItems())[0]?.transcript, transcript)
+      assert.equal(clipboardWrites.length, clipboardWriteCount)
+    })
+
+    await t.test('認識と送信が並行しても件数、録音優先、キャンセルを保つ', async (context) => {
+      const getStatus = ipcHandlers.get('status:get')
+      assert.ok(getStatus != null)
+      const previousHistory = await history.listItems()
+      const sending = Promise.withResolvers<void>()
+      const recognition = Promise.withResolvers<string>()
+      const pane = { paneId: 'recording-pane' }
+      const run = context.mock.fn<HerdrTransport['run']>(() => sending.promise)
+      transcribe = async () => 'キャンセルする送信'
+
+      try {
+        jobs.submitRecordingData(
+          { sessionId: 'recording-herdr-cancelled', webmData: validWebm },
+          Promise.resolve({
+            kind: 'herdr',
+            pane,
+            transport: { getCurrentPane: async (): Promise<HerdrPane> => pane, run }
+          })
+        )
+        await waitFor(async () => run.mock.callCount() === 1)
+        const transcribeCallCount = transcribeMock.mock.callCount()
+        transcribe = async () => await recognition.promise
+        jobs.submitRecordingData(
+          { sessionId: 'recording-concurrent-cancelled', webmData: validWebm },
+          Promise.resolve({ kind: 'clipboard' })
+        )
+        await waitFor(async () => transcribeMock.mock.callCount() === transcribeCallCount + 1)
+        const processingStatus = {
+          kind: 'processing',
+          jobCounts: { transcribing: 1, sending: 1, saving: 0 }
+        }
+        assert.deepEqual(getStatus(), processingStatus)
+
+        const sessionId = 'recording-during-processing'
+        jobs.startRecording(sessionId)
+        const recordingStatusSchema = z.object({
+          kind: z.literal('recording'),
+          processingJobCount: z.number()
+        })
+        assert.deepEqual(recordingStatusSchema.parse(getStatus()), {
+          kind: 'recording',
+          processingJobCount: 2
+        })
+        jobs.stopRecording(sessionId)
+        assert.deepEqual(getStatus(), processingStatus)
+
+        jobs.cancel()
+        assert.deepEqual(getStatus(), { kind: 'idle', processingJobCount: 0 })
+        assert.equal(run.mock.calls[0]?.arguments[2].aborted, true)
+      } finally {
+        sending.resolve()
+        recognition.resolve('キャンセルする認識結果')
+        await jobs.waitForJobs()
+      }
+
+      assert.deepEqual(getStatus(), { kind: 'idle', processingJobCount: 0 })
+      assert.deepEqual(await history.listItems(), previousHistory)
+    })
+
+    await t.test('WAV保存後の失敗を同じ履歴と音声で再認識してコピーする', async (context) => {
       transcribe = async () => {
         throw new Error('認識失敗')
       }
@@ -136,9 +319,21 @@ test('保存済み音声の再認識と履歴上限の整合性', async (t) => {
       const originalAudioPath = failed.audioPath
       const originalCreatedAt = failed.createdAt
 
+      const getStatus = ipcHandlers.get('status:get')
+      assert.ok(getStatus != null)
+      const originalRecord = history.recordCompletedItem.bind(history)
+      let savingStatus: unknown
+      context.mock.method(history, 'recordCompletedItem', async (input) => {
+        savingStatus = getStatus()
+        return await originalRecord(input)
+      })
       transcribe = async () => '再認識した本文'
       await jobs.retryHistoryItem(failed.id)
       await jobs.waitForJobs()
+      assert.deepEqual(savingStatus, {
+        kind: 'processing',
+        jobCounts: { transcribing: 0, sending: 0, saving: 1 }
+      })
       const [completed] = await history.listItems()
       assert.equal(completed.id, failed.id)
       assert.equal(completed.createdAt, originalCreatedAt)
@@ -206,9 +401,10 @@ test('保存済み音声の再認識と履歴上限の整合性', async (t) => {
       )
       const statusHandler = ipcHandlers.get('status:get')
       assert.ok(statusHandler != null)
-      const status = statusHandler()
-      assert.ok(typeof status === 'object' && status != null && 'processingJobCount' in status)
-      assert.equal(status.processingJobCount, 2)
+      assert.deepEqual(statusHandler(), {
+        kind: 'processing',
+        jobCounts: { transcribing: 2, sending: 0, saving: 0 }
+      })
       await waitFor(async () => (await history.listItems())[0]?.transcript === '並行した通常録音')
       await fs.access(sourcePath)
       assert.equal((await history.listItems()).length, 1)

@@ -4,6 +4,13 @@ export type RecordingTargetSummary =
   | { kind: 'clipboard' }
   | { kind: 'herdr'; paneId: string }
 
+/** 処理段階ごとの文字起こしジョブ件数 */
+export type ProcessingJobCounts = {
+  transcribing: number
+  sending: number
+  saving: number
+}
+
 /** 状態ウィンドウ表示状態 */
 export type StatusWindowState =
   | { kind: 'idle'; processingJobCount: number }
@@ -14,6 +21,6 @@ export type StatusWindowState =
       target: RecordingTargetSummary
       inputWarning: boolean
     }
-  | { kind: 'transcribing'; processingJobCount: number }
+  | { kind: 'processing'; jobCounts: ProcessingJobCounts }
   | { kind: 'completed'; message: string; processingJobCount: number }
   | { kind: 'failed'; message: string; processingJobCount: number }
