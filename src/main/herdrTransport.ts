@@ -21,6 +21,16 @@ async function parseCurrentPane(stdout: string): Promise<HerdrPane> {
   return { paneId: response.result.pane.pane_id }
 }
 
+function createRunArguments(pane: HerdrPane, text: string): string[] {
+  // Herdrはpane runの本文でも起動オプションを解釈し、区切りの -- は本文に含める。
+  if (/^--(?:session|remote|remote-keybindings)(?:=|$)/.test(text)) {
+    const keys = Array.from(text, (character) => (character === ' ' ? 'Space' : character))
+    return ['pane', 'send-keys', pane.paneId, ...keys, 'Enter']
+  }
+
+  return ['pane', 'run', pane.paneId, text]
+}
+
 /** ローカルのHerdr CLIへ接続するtransport */
 export class LocalHerdrTransport implements HerdrTransport {
   private readonly config: HerdrMacosConfig
@@ -37,7 +47,7 @@ export class LocalHerdrTransport implements HerdrTransport {
 
   /** 指定したHerdrペインで文字列を実行 */
   async run(pane: HerdrPane, text: string, signal: AbortSignal): Promise<void> {
-    await execFileText(this.config.binaryPath, ['pane', 'run', pane.paneId, text], signal)
+    await execFileText(this.config.binaryPath, createRunArguments(pane, text), signal)
   }
 }
 
@@ -57,7 +67,7 @@ export class WslHerdrTransport implements HerdrTransport {
 
   /** 指定したHerdrペインで文字列を実行 */
   async run(pane: HerdrPane, text: string, signal: AbortSignal): Promise<void> {
-    await execFileText('wsl.exe', this.createArguments(['pane', 'run', pane.paneId, text]), signal)
+    await execFileText('wsl.exe', this.createArguments(createRunArguments(pane, text)), signal)
   }
 
   private createArguments(commandArguments: readonly string[]): string[] {
@@ -66,7 +76,7 @@ export class WslHerdrTransport implements HerdrTransport {
       this.config.wslDistribution,
       '-u',
       this.config.wslUser,
-      '--',
+      '--exec',
       this.config.binaryPath,
       ...commandArguments
     ]
