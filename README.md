@@ -120,14 +120,14 @@ WezTermを前面にし、ウィンドウタイトルに`[HERDR]`が表示され�
 
 ### Windows
 
-使用するWSLの情報と、WSL内にあるHerdr実行ファイルのパスを指定します。
+使用するWSLの情報と、WSL内にあるHerdr実行ファイルの絶対パスを指定します。シェルを介さずに起動するため、`~`や`$HOME`は展開されません。
 
 ```yaml
 herdr:
   windows:
     wslDistribution: '<WSLディストリビューション名>'
     wslUser: '<WSLユーザー名>'
-    binaryPath: '<WSL内のHerdr実行ファイルのパス>'
+    binaryPath: '<WSL内のHerdr実行ファイルの絶対パス>'
 ```
 
 Windows TerminalでUbuntuの[標準プロファイル](https://github.com/ubuntu/wsl-setup/blob/86a561d5149a9d76ec3c9b3ce2745e7ebca5f2ad/wsl/terminal-profile.json#L5)を使う場合は、アプリによるタイトル変更を抑止する`"suppressApplicationTitle": true`が設定されています。Windows Terminalの`settings.json`で`profiles.list`内の使用するWSLプロファイルに`"suppressApplicationTitle": false`を追加するか、既存の値を変更してください。

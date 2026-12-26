@@ -66,7 +66,7 @@ export class WslHerdrTransport implements HerdrTransport {
       this.config.wslDistribution,
       '-u',
       this.config.wslUser,
-      '--',
+      '--exec',
       this.config.binaryPath,
       ...commandArguments
     ]
